@@ -107,6 +107,9 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND AND STRAW_TEST_HTTP)
   add_test(NAME normalization_http_ranges
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_norm_dump.py
             $<TARGET_FILE:straw_cli> $<TARGET_FILE:v10_api_probe> --http)
+  add_test(NAME legacy_http_round_trips
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_legacy_http.py
+            $<TARGET_FILE:straw_cli> ${CMAKE_CURRENT_SOURCE_DIR}/../R/inst/extdata/test.hic)
   add_test(NAME v10_http_ranges
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v10.py
             $<TARGET_FILE:straw_cli> $<TARGET_FILE:v10_api_probe> --http)

@@ -46,6 +46,7 @@
 #include "hic_slice.h"
 #include "legacy_norm_index.h"
 #include "file_source.h"
+#include "legacy_file.h"
 
 using namespace std;
 
@@ -273,8 +274,9 @@ public:
     ifstream fin;
     CURL *curl = nullptr;
     bool isHttp = false;
+    straw_file::ReadAhead ahead;
 
-    explicit HiCFileStream(const string &fileName) {
+    explicit HiCFileStream(const string &fileName) : ahead(fileName) {
         if (std::strncmp(fileName.c_str(), prefix.c_str(), prefix.size()) == 0) {
             isHttp = true;
             curl = initCURL(fileName.c_str());
@@ -305,6 +307,15 @@ public:
     }
 
     char *readCompressedBytes(indexEntry idx) {
+        straw_file::Bytes early;
+        if (ahead.take(idx.position, idx.size, early)) {
+            char *buffer = static_cast<char *>(malloc(early.size() ? early.size() : 1));
+            if (buffer == nullptr) {
+                throw bad_alloc();
+            }
+            std::copy(early.begin(), early.end(), buffer);
+            return buffer;
+        }
         if (isHttp) {
             int64_t received = 0;
             char *buffer = getData(curl, idx.position, idx.size, received);
@@ -766,20 +777,6 @@ set<int32_t> getBlockNumbersForRegionFromBinPositionV9Intra(int64_t *regionIndic
     return blocksSet;
 }
 
-// The v7+ row/column loops advance `index` independently of the record count in
-// the block header, so a corrupt or truncated block can drive it past the end of
-// the vector. Reject that instead of writing out of bounds.
-void appendRecord(vector<contactRecord> &vector, int32_t index, int32_t binX, int32_t binY, float counts) {
-    if (index < 0 || static_cast<size_t>(index) >= vector.size()) {
-        throw runtime_error("Corrupt .hic block: more records than the block header declares");
-    }
-    contactRecord record = contactRecord();
-    record.binX = binX;
-    record.binY = binY;
-    record.counts = counts;
-    vector[index] = record;
-}
-
 // Upper bound on how far a stored block expands. Both the output buffer and the
 // decompressor's capacity are derived from this single constant.
 static const int64_t DECOMPRESSION_FACTOR = 10; // biggest ratio seen so far is 3
@@ -833,205 +830,21 @@ int32_t decompressBlock(indexEntry idx, char *compressedBytes, char *uncompresse
     return static_cast<int32_t>(produced);
 }
 
-// Grow for highly compressible blocks; contact depth does not bound the
-// compression ratio. Keep the legacy fixed-buffer API for external callers.
-static vector<char> decompressGrowing(indexEntry idx, const char* compressed) {
-    const size_t limit = static_cast<size_t>(INT32_MAX);
-    vector<char> bytes(min(limit, max(size_t(65536), size_t(idx.size) * 10)));
-    const bool zstd = isZstdCompressed(compressed, idx.size);
-    for (;;) {
-        size_t produced = 0;
-        bool needsSpace = false;
-        if (zstd) {
-            auto result = ZSTD_decompress(bytes.data(), bytes.size(), compressed, size_t(idx.size));
-            if (!ZSTD_isError(result)) produced = result;
-            else {
-                auto declared = ZSTD_getFrameContentSize(compressed, size_t(idx.size));
-                if (declared != ZSTD_CONTENTSIZE_ERROR && declared != ZSTD_CONTENTSIZE_UNKNOWN && declared > bytes.size()) needsSpace = true;
-                else throw runtime_error("Unable to decompress .hic zstd block");
-            }
-        } else {
-            uLongf length = bytes.size();
-            int status = uncompress(reinterpret_cast<Bytef*>(bytes.data()), &length,
-                                    reinterpret_cast<const Bytef*>(compressed), uLong(idx.size));
-            if (status == Z_OK) produced = length;
-            else if (status == Z_BUF_ERROR) needsSpace = true;
-            else throw runtime_error("Unable to decompress .hic zlib block");
-        }
-        if (!needsSpace) {bytes.resize(produced); return bytes;}
-        if (bytes.size() == limit) throw runtime_error("Decompressed .hic block exceeds 2 GiB");
-        bytes.resize(min(limit, bytes.size() * 2));
-    }
-}
-
 long getNumRecordsInBlock(HiCFileStream &stream, indexEntry idx, int32_t version){
     if (idx.size <= 0) {
         return 0;
     }
     unique_ptr<char, decltype(&free)> compressedBytes(stream.readCompressedBytes(idx), &free);
-    auto decoded = decompressGrowing(idx, compressedBytes.get());
-    char *uncompressedBytes = decoded.data();
-    int32_t uncompressedSize = static_cast<int32_t>(decoded.size());
-
-    // create stream from buffer for ease of use
-    memstream bufferin(uncompressedBytes, uncompressedSize);
-    uint64_t nRecords;
-    nRecords = static_cast<uint64_t>(readInt32FromFile(bufferin));
-    return nRecords;
+    const auto decoded = straw_legacy::unpack(reinterpret_cast<const uint8_t *>(compressedBytes.get()), size_t(idx.size));
+    return static_cast<long>(static_cast<uint32_t>(straw_legacy::BlockBytes(decoded).get<int32_t>()));
 }
 
 // this is the meat of reading the data.  takes in the block number and returns the set of contact records corresponding to
 // that block.  the block data is compressed and must be decompressed using the zlib library functions
 vector<contactRecord> readBlock(HiCFileStream &stream, indexEntry idx, int32_t version) {
-    if (idx.size <= 0) {
-        vector<contactRecord> v;
-        return v;
-    }
+    if (idx.size <= 0) return vector<contactRecord>();
     unique_ptr<char, decltype(&free)> compressedBytes(stream.readCompressedBytes(idx), &free);
-    auto decoded = decompressGrowing(idx, compressedBytes.get());
-    char *uncompressedBytes = decoded.data();
-    int32_t uncompressedSize = static_cast<int32_t>(decoded.size());
-
-    // create stream from buffer for ease of use
-    memstream bufferin(uncompressedBytes, uncompressedSize);
-    uint64_t nRecords;
-    nRecords = static_cast<uint64_t>(readInt32FromFile(bufferin));
-    // A record cannot be encoded in fewer than 3 bytes, so a declared count that
-    // exceeds the payload means the header is corrupt.
-    if (nRecords > static_cast<uint64_t>(uncompressedSize)) {
-        throw runtime_error("Corrupt .hic block: record count exceeds block size");
-    }
-    vector<contactRecord> v(nRecords);
-    int32_t index = 0;
-    // different versions have different specific formats
-    if (version < 7) {
-        for (uInt i = 0; i < nRecords; i++) {
-            int32_t binX = readInt32FromFile(bufferin);
-            int32_t binY = readInt32FromFile(bufferin);
-            float counts = readFloatFromFile(bufferin);
-            appendRecord(v, i, binX, binY, counts);
-        }
-    } else {
-        int32_t binXOffset = readInt32FromFile(bufferin);
-        int32_t binYOffset = readInt32FromFile(bufferin);
-        bool useShort = readCharFromFile(bufferin) == 0; // yes this is opposite of usual
-
-        bool useShortBinX = true;
-        bool useShortBinY = true;
-        if (version > 8) {
-            useShortBinX = readCharFromFile(bufferin) == 0;
-            useShortBinY = readCharFromFile(bufferin) == 0;
-        }
-
-        char type = readCharFromFile(bufferin);
-
-        bool allCountsOne = false;
-        bool useDeltaColumn = false;
-        if (version > 9) {
-            allCountsOne  = readCharFromFile(bufferin) != 0;
-            useDeltaColumn = readCharFromFile(bufferin) != 0;
-        }
-
-        if (type == 1) {
-            if (useShortBinX && useShortBinY) {
-                int16_t rowCount = readInt16FromFile(bufferin);
-                for (int i = 0; i < rowCount; i++) {
-                    int32_t binY = binYOffset + readInt16FromFile(bufferin);
-                    int16_t colCount = readInt16FromFile(bufferin);
-                    int32_t prevColVal = 0;
-                    for (int j = 0; j < colCount; j++) {
-                        int32_t colVal = (int32_t)readInt16FromFile(bufferin);
-                        if (useDeltaColumn) prevColVal += colVal; else prevColVal = colVal;
-                        int32_t binX = binXOffset + prevColVal;
-                        float counts = 1.0f;
-                        if (!allCountsOne) {
-                            counts = useShort ? (float)readInt16FromFile(bufferin) : readFloatFromFile(bufferin);
-                        }
-                        appendRecord(v, index++, binX, binY, counts);
-                    }
-                }
-            } else if (useShortBinX && !useShortBinY) {
-                int32_t rowCount = readInt32FromFile(bufferin);
-                for (int i = 0; i < rowCount; i++) {
-                    int32_t binY = binYOffset + readInt32FromFile(bufferin);
-                    int16_t colCount = readInt16FromFile(bufferin);
-                    int32_t prevColVal = 0;
-                    for (int j = 0; j < colCount; j++) {
-                        int32_t colVal = (int32_t)readInt16FromFile(bufferin);
-                        if (useDeltaColumn) prevColVal += colVal; else prevColVal = colVal;
-                        int32_t binX = binXOffset + prevColVal;
-                        float counts = 1.0f;
-                        if (!allCountsOne) {
-                            counts = useShort ? (float)readInt16FromFile(bufferin) : readFloatFromFile(bufferin);
-                        }
-                        appendRecord(v, index++, binX, binY, counts);
-                    }
-                }
-            } else if (!useShortBinX && useShortBinY) {
-                int16_t rowCount = readInt16FromFile(bufferin);
-                for (int i = 0; i < rowCount; i++) {
-                    int32_t binY = binYOffset + readInt16FromFile(bufferin);
-                    int32_t colCount = readInt32FromFile(bufferin);
-                    int32_t prevColVal = 0;
-                    for (int j = 0; j < colCount; j++) {
-                        int32_t colVal = readInt32FromFile(bufferin);
-                        if (useDeltaColumn) prevColVal += colVal; else prevColVal = colVal;
-                        int32_t binX = binXOffset + prevColVal;
-                        float counts = 1.0f;
-                        if (!allCountsOne) {
-                            counts = useShort ? (float)readInt16FromFile(bufferin) : readFloatFromFile(bufferin);
-                        }
-                        appendRecord(v, index++, binX, binY, counts);
-                    }
-                }
-            } else {
-                int32_t rowCount = readInt32FromFile(bufferin);
-                for (int i = 0; i < rowCount; i++) {
-                    int32_t binY = binYOffset + readInt32FromFile(bufferin);
-                    int32_t colCount = readInt32FromFile(bufferin);
-                    int32_t prevColVal = 0;
-                    for (int j = 0; j < colCount; j++) {
-                        int32_t colVal = readInt32FromFile(bufferin);
-                        if (useDeltaColumn) prevColVal += colVal; else prevColVal = colVal;
-                        int32_t binX = binXOffset + prevColVal;
-                        float counts = 1.0f;
-                        if (!allCountsOne) {
-                            counts = useShort ? (float)readInt16FromFile(bufferin) : readFloatFromFile(bufferin);
-                        }
-                        appendRecord(v, index++, binX, binY, counts);
-                    }
-                }
-            }
-        } else if (type == 2) {
-            int32_t nPts = readInt32FromFile(bufferin);
-            int16_t w = readInt16FromFile(bufferin);
-
-            for (int i = 0; i < nPts; i++) {
-                //int32_t idx = (p.y - binOffset2) * w + (p.x - binOffset1);
-                int32_t row = i / w;
-                int32_t col = i - row * w;
-                int32_t bin1 = binXOffset + col;
-                int32_t bin2 = binYOffset + row;
-
-                float counts;
-                if (useShort) {
-                    int16_t c = readInt16FromFile(bufferin);
-                    if (c != -32768) {
-                        appendRecord(v, index++, bin1, bin2, c);
-                    }
-                } else {
-                    counts = readFloatFromFile(bufferin);
-                    if (!isnan(counts)) {
-                        appendRecord(v, index++, bin1, bin2, counts);
-                    }
-                }
-            }
-        }
-    }
-    if (version >= 7) {
-        v.resize(static_cast<size_t>(index));
-    }
-    return v;
+    return straw_legacy::decodeBlock(reinterpret_cast<const uint8_t *>(compressedBytes.get()), size_t(idx.size), version);
 }
 
 vector<contactRecord> readBlock(const string &fileName, indexEntry idx, int32_t version) {
@@ -1309,6 +1122,12 @@ public:
         this->norm = norm;
         this->resolution = resolution;
 
+        if (straw_file::isRemote(fileName)) {
+            openDistant(unit, nviPosition > 0 && nviLength > 0);
+            if (!isIntra && numBins1 > 0 && numBins2 > 0) avgCount = (sumCounts / numBins1) / numBins2;
+            return;
+        }
+
         straw_file::Stream stream(fileName);
         indexEntry c1NormEntry{}, c2NormEntry{};
         stream.seekg(master, ios::beg);
@@ -1354,6 +1173,41 @@ public:
         if (!isIntra && numBins1 > 0 && numBins2 > 0) {
             avgCount = (sumCounts / numBins1) / numBins2;   // <= trying to avoid overflows
         }
+    }
+
+    // The steps of the constructor in a few round trips instead of one for each record of the footer.
+    void openDistant(const string &unit, bool indexed) {
+        const auto file = straw_legacy::File::open(fileName, false);
+        if (!file) throw runtime_error("not a v6-v9 file");
+        const auto *zoom = file->zoom(c1, c2, resolution, unit);
+        if (!zoom) {
+            cerr << "File doesn't have the given chr_chr map " << c1 << "_" << c2 << " at " << resolution << " " << unit << endl;
+            return;
+        }
+        sumCounts = zoom->sumCounts;
+        blockBinCount = zoom->blockBinCount;
+        blockColumnCount = zoom->blockColumnCount;
+        for (const auto &block : zoom->blocks) blockMap[block.first] = block.second;
+        if (norm != "NONE") {
+            const auto vectors = file->vectors(norm, resolution, {c1, c2}, unit);
+            if (!vectors[0] || !vectors[1]) {
+                if (version == 9 && indexed && (matrixType == "observed" || !isIntra))
+                    throw runtime_error("v9 normalization vectors not found for requested chromosomes, unit and resolution");
+                cerr << "File did not contain " << norm << " normalization vectors for one or both chromosomes at "
+                     << resolution << " " << unit << endl;
+                return;
+            }
+            c1Norm = *vectors[0];
+            c2Norm = *vectors[1];
+        }
+        if (isIntra && matrixType != "observed") {
+            expectedValues = file->expected(norm, resolution, c1, unit);
+            if (expectedValues.empty()) {
+                cerr << "File did not contain expected values vectors at " << resolution << " " << unit << endl;
+                return;
+            }
+        }
+        foundFooter = true;
     }
 
     static vector<double> readNormalizationVectorFromFooter(indexEntry cNormEntry, int32_t &version,
@@ -1504,13 +1358,17 @@ public:
         set<int32_t> blockNumbers = getBlockNumbers(regionIndices);
         // One stream for the whole query rather than one per block.
         HiCFileStream stream(fileName);
+        vector<indexEntry> present;
         for (int32_t blockNumber : blockNumbers) {
-            auto found = blockMap.find(blockNumber);
-            if (found == blockMap.end()) {
-                continue;
-            }
+            const auto found = blockMap.find(blockNumber);
+            if (found != blockMap.end() && found->second.size > 0) present.push_back(found->second);
+        }
+        for (size_t i = 0; i < present.size(); ++i) {
+            stream.ahead.before(i, present.size(), [&](size_t j) {
+                return straw_file::Range{present[j].position, present[j].size};
+            });
             processBlockRecords(
-                stream, found->second, version,
+                stream, present[i], version,
                 origRegionIndices, resolution,
                 norm, c1Norm, c2Norm, isIntra,
                 matrixType, expectedValues, avgCount,
@@ -2066,38 +1924,23 @@ int32_t getVersionForFile(const string &fileName) {
 
 // Names in the vector index that ends a v6-v8 file. A file written without
 // normalization stops before that index.
-static vector<string> legacyNormalizations(const HiCFile &file) {
-    vector<string> names;
-    straw_file::Stream in(file.fileName);
-    in.seekg(file.master);
-    const int64_t length = readInt32FromFile(in);
-    if (!in || length < 0) return names;
-    in.seekg(file.master + 4 + length);
-    const auto count = [&]() -> int32_t {
-        const int32_t n = readInt32FromFile(in);
-        if (n < 0) throw runtime_error("invalid count in the normalization section");
-        return in ? n : 0;
-    };
-    for (int32_t left = count(); left > 0 && in; --left) {  // expected curves
-        string name, unit;
-        getline(in, name, '\0');
-        getline(in, unit, '\0');
-        readInt32FromFile(in);
-        in.seekg(int64_t(count()) * 8, ios::cur);
-        in.seekg(int64_t(count()) * 12, ios::cur);
-    }
-    for (int32_t left = count(); left > 0; --left) {  // vectors
-        string name, unit;
-        getline(in, name, '\0');
-        readInt32FromFile(in);
-        getline(in, unit, '\0');
-        readInt32FromFile(in);
-        readInt64FromFile(in);
-        readInt32FromFile(in);
-        if (!in) throw runtime_error("truncated normalization index");
-        if (names.empty() || names.back() != name) names.push_back(name);
-    }
-    return names;
+static unique_ptr<straw_legacy::File> openLegacy(const string &fileName, bool withNormalizations = true) {
+    auto file = straw_legacy::File::open(fileName, withNormalizations);
+    if (!file) throw runtime_error("not a v6-v9 file");
+    return file;
+}
+
+static vector<string> normalizationsWithNone(straw_legacy::File &file) {
+    vector<string> values{"NONE"};
+    for (const string &name : file.normalizations())
+        if (find(values.begin(), values.end(), name) == values.end()) values.push_back(name);
+    return values;
+}
+
+static vector<int32_t> wholeGenomeResolutions(straw_legacy::File &file) {
+    for (const chromosome &chr : file.chromosomes())
+        if (straw_legacy::isWholeGenome(chr.name)) return file.zooms(chr.index, chr.index);
+    return {};
 }
 
 vector<string> getNormalizationsForFile(const string &fileName) {
@@ -2106,24 +1949,7 @@ vector<string> getNormalizationsForFile(const string &fileName) {
         if (find(values.begin(), values.end(), "NONE") == values.end()) values.push_back("NONE");
         return values;
     }
-    vector<string> values{"NONE"};
-    HiCFile file(fileName);
-    if (file.version == 9 && file.nviPosition > 0 && file.nviLength > 0) {
-        straw_file::Source source(fileName);
-        auto bytes = source.read(file.nviPosition, file.nviLength);
-        for (const auto &entry : straw_v9::normalizationIndex(bytes.data(), bytes.size()))
-            if (find(values.begin(), values.end(), entry.normalization) == values.end())
-                values.push_back(entry.normalization);
-    } else if (file.version == 9) {
-        StrawNormalizationVectors vectors(fileName);
-        for (const auto &entry : vectors.entries())
-            if (find(values.begin(), values.end(), entry.normalization) == values.end())
-                values.push_back(entry.normalization);
-    } else {
-        for (const string &name : legacyNormalizations(file))
-            if (find(values.begin(), values.end(), name) == values.end()) values.push_back(name);
-    }
-    return values;
+    return normalizationsWithNone(*openLegacy(fileName));
 }
 
 vector<pair<string, string>> getAttributesForFile(const string &fileName) {
@@ -2132,48 +1958,7 @@ vector<pair<string, string>> getAttributesForFile(const string &fileName) {
 }
 
 static vector<int32_t> wholeGenomeResolutions(HiCFile &file) {
-    const auto chromosomes = file.getChromosomes();
-    const auto all = find_if(chromosomes.begin(), chromosomes.end(), [](const chromosome &chr) {
-        string name = chr.name;
-        transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
-        return name == "all";
-    });
-    if (all == chromosomes.end()) return {};
-    straw_file::Stream stream(file.fileName);
-    int64_t position = 0;
-    indexEntry first{}, second{};
-    vector<double> expected;
-    stream.seekg(file.master);
-    const bool found = readFooter(stream, file.master, file.version, all->index, all->index,
-                                  "observed", "NONE", "BP", 0, position, first, second, expected,
-                                  file.nviPosition, file.nviLength);
-    if (!found) return {};
-    straw_file::Source source(file.fileName);
-    auto bytes = source.read(position, 12);
-    straw_v10::Cursor header(bytes);
-    header.word(); header.word();
-    const uint32_t count = header.word();
-    if (count > 100000) throw runtime_error("invalid All matrix resolution count");
-    uint64_t offset = static_cast<uint64_t>(position) + 12;
-    vector<int32_t> result;
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto prefix = source.read(offset, 3);
-        const bool bp = prefix[0] == 'B' && prefix[1] == 'P' && prefix[2] == 0;
-        const uint64_t unitSize = bp ? 3 : 5;
-        bytes = source.read(offset, unitSize + 36);
-        if (!bp && string(reinterpret_cast<const char *>(bytes.data()), 5) != string("FRAG\0", 5))
-            throw runtime_error("invalid All matrix unit");
-        straw_v10::Cursor zoom(bytes);
-        zoom.at = unitSize + 20; // unit, old zoom index, four summary floats
-        const uint32_t resolution = zoom.word();
-        zoom.word(); zoom.word();
-        const uint32_t blocks = zoom.word();
-        const uint64_t length = unitSize + 36 + uint64_t(blocks) * 16;
-        source.interval(offset, length);
-        offset += length;
-        if (bp && resolution > 0 && resolution <= INT32_MAX) result.push_back(static_cast<int32_t>(resolution));
-    }
-    return result;
+    return wholeGenomeResolutions(*openLegacy(file.fileName, false));
 }
 
 StrawFileInfo getFileInfo(const string &fileName) {
@@ -2197,15 +1982,15 @@ StrawFileInfo getFileInfo(const string &fileName) {
         info.attributes = file.attributes();
         return info;
     }
-    HiCFile file(fileName);
-    info.version = file.version;
-    info.genome = file.genomeID;
-    info.chromosomes = file.getChromosomes();
-    info.bpResolutions = file.resolutions;
-    info.wholeGenomeResolutions = wholeGenomeResolutions(file);
-    info.fragResolutions = file.fragResolutions;
-    info.normalizations = getNormalizationsForFile(fileName);
-    info.attributes = file.attributes;
+    const auto file = openLegacy(fileName);
+    info.version = file->version();
+    info.genome = file->genome();
+    info.chromosomes = file->chromosomes();
+    info.bpResolutions = file->resolutions();
+    info.wholeGenomeResolutions = wholeGenomeResolutions(*file);
+    info.fragResolutions = file->fragmentResolutions();
+    info.normalizations = normalizationsWithNone(*file);
+    info.attributes = file->attributes();
     return info;
 }
 

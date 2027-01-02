@@ -105,7 +105,7 @@ def check(probe, path, factor, cells, score=False, trans=False, bounds=None, rev
 
 
 def http_check(probe, path, factor, entries, stream_before=None):
-    """Count actual source reads; optionally demand output before a later read."""
+    """Every block is downloaded once, alone or with its neighbours; optionally demand output before a later read."""
     data = path.read_bytes()
     requests = collections.Counter()
     first = threading.Event()
@@ -118,7 +118,7 @@ def http_check(probe, path, factor, entries, stream_before=None):
         def do_GET(self):
             start, end = map(int, self.headers['Range'][6:].split('-'))
             requests[start, end-start+1] += 1
-            if stream_before == start and not first.wait(5):
+            if stream_before is not None and start <= stream_before <= end and not first.wait(5):
                 failures.append('no aggregate emitted before reading the final source block')
             self.send_response(206)
             self.send_header('Content-Range', f'bytes {start}-{end}/{len(data)}')
@@ -145,7 +145,9 @@ def http_check(probe, path, factor, entries, stream_before=None):
                 proc.communicate()
         assert not failures, failures
         for _, size, pos in entries:
-            assert requests[pos, size] == 1, (pos, size, requests[pos, size])
+            reads = [n for (start, length), n in requests.items() if start < pos + size and pos < start + length]
+            whole = [n for (start, length), n in requests.items() if start <= pos and pos + size <= start + length]
+            assert reads == whole == [1], (pos, size, requests)
     finally:
         server.shutdown()
         server.server_close()

@@ -620,29 +620,35 @@ struct File::Impl {
         uint64_t totalBlocks = 0, totalCells = 0, sum = 0;
         const auto &index = blockIndex(z);
         const auto ranges = candidateBlockRanges(z, x0, x1, y0, y1);
+        std::vector<const BlockEntry *> present;
         for (const auto &range : ranges) {
             auto entry = std::lower_bound(index.begin(), index.end(), range.first,
                                           [](const BlockEntry &a, uint32_t number) {
                                               return a.number < number;
                                           });
-            for (; entry != index.end() && entry->number <= range.second; ++entry) {
-                auto bytes = source.read(entry->pos, entry->len);
-                Cursor c(bytes);
-                c.magic("H10B");
-                require(c.byte() == 1 && c.byte() == 1, "unknown block codec/record version");
-                c.zero(2);
-                uint32_t raw = c.word();
-                require(c.word() == entry->number && raw >= 40, "block record/index mismatch");
-                auto payload = decompress(decoder.get(), c, raw);
-                block(Cursor(payload), entry->number, z, key, [&](const Record &r) {
-                    ++totalCells;
-                    if (!z.type)
-                        sum = add(sum, r.count);
-                    cb(r, entry->number);
-                });
-                ++totalBlocks;
-                if (blockFinished) blockFinished(entry->number);
-            }
+            for (; entry != index.end() && entry->number <= range.second; ++entry) present.push_back(&*entry);
+        }
+        for (size_t n = 0; n < present.size(); ++n) {
+            const BlockEntry *entry = present[n];
+            source.ahead.before(n, present.size(), [&](size_t j) {
+                return straw_file::Range{static_cast<int64_t>(present[j]->pos), static_cast<int64_t>(present[j]->len)};
+            });
+            auto bytes = source.read(entry->pos, entry->len);
+            Cursor c(bytes);
+            c.magic("H10B");
+            require(c.byte() == 1 && c.byte() == 1, "unknown block codec/record version");
+            c.zero(2);
+            uint32_t raw = c.word();
+            require(c.word() == entry->number && raw >= 40, "block record/index mismatch");
+            auto payload = decompress(decoder.get(), c, raw);
+            block(Cursor(payload), entry->number, z, key, [&](const Record &r) {
+                ++totalCells;
+                if (!z.type)
+                    sum = add(sum, r.count);
+                cb(r, entry->number);
+            });
+            ++totalBlocks;
+            if (blockFinished) blockFinished(entry->number);
         }
         if (totalBlocks == index.size())
             require(totalBlocks == z.blocks && totalCells == z.occupied && (z.type || sum == z.sum),

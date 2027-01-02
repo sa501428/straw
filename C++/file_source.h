@@ -2,6 +2,7 @@
 // Bounded local/HTTP byte ranges shared by the V9 vector and V10 readers.
 #include "v10_binary.h"
 #include "straw_network.h"
+#include "byte_ranges.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -19,6 +20,7 @@ struct Source {
     CURL *curl = nullptr;
     uint64_t size = 0, requested = 0, responseStart = UINT64_MAX, responseEnd = 0;
     Bytes response;
+    ReadAhead ahead;
     static size_t write(char *p, size_t a, size_t b, void *context) {
         auto &s = *static_cast<Source *>(context);
         if (b && a > SIZE_MAX / b)
@@ -54,7 +56,7 @@ struct Source {
         }
         return n;
     }
-    explicit Source(const std::string &path) {
+    explicit Source(const std::string &path) : ahead(path) {
         if (path.compare(0, 7, "http://") == 0 || path.compare(0, 8, "https://") == 0) {
             static std::once_flag once;
             std::call_once(once, [] {
@@ -93,6 +95,8 @@ struct Source {
         require(len > 0 && len <= allocationLimit, "record exceeds allocation limit");
         if (size)
             interval(pos, len);
+        Bytes early;
+        if (ahead.take(static_cast<int64_t>(pos), static_cast<int64_t>(len), early)) return early;
         if (!curl) {
             Bytes out(static_cast<size_t>(len));
             file.clear();
